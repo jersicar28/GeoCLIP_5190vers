@@ -1,77 +1,125 @@
-# Image2GPS — frozen CLIP + GeoCLIP-style head
+# Image2GPS: Campus Photo Geolocalization with Frozen CLIP
 
-```
-image(224²) → frozen CLIP ViT-B/16 → standardise → head(LN→Drop→512→ReLU→512, L2)  ─┐ cosine sim ─ softmax over fixed GPS gallery (2048 pts)
-GPS gallery → multi-scale random-Fourier-feature location encoder (L2) ─────────────┘            └→ mode-seeking weighted mean → [lat, lon]
-```
-Loss = symmetric in-batch InfoNCE (near-duplicate positions masked) + image→gallery cross-entropy with distance-smoothed targets (τ = 25 m).
-Only the head / location encoder / temperature train (on cached CLIP features, minutes on a laptop CPU).
+Predict the GPS coordinates (latitude, longitude) of a photo taken on campus, using a frozen CLIP vision transformer and a lightweight GeoCLIP-style retrieval head.
 
-## 0. Files
-| file | what |
+Built for CIS 5190 (Applied Machine Learning), Project A.
+
+| Setting | Mean error | Median error | Within 25 m |
+|---|---|---|---|
+| Random 15% holdout | **12.0 m** | 7.6 m | 88% |
+| Block holdout (unseen 60 m areas) | **58.8 m** | 50.0 m | 23% |
+
+See [Results](#results) for baselines and an honest discussion of what these numbers mean.
+
+## Approach
+
+```mermaid
+flowchart LR
+    A[Photo 224x224] --> B[Frozen CLIP ViT-B/16]
+    B --> C[Feature standardization]
+    C --> D[Image head: LayerNorm, MLP, L2 norm]
+    G[Fixed GPS gallery, 2048 points] --> H[Location encoder: multi-scale random Fourier features]
+    D --> S[Cosine similarity and softmax]
+    H --> S
+    S --> P[Mode-seeking weighted mean]
+    P --> O[Predicted lat, lon]
+```
+
+1. **Frozen backbone.** A CLIP ViT-B/16 (OpenAI weights) turns each photo into a 512-d embedding. It is never trained, so features are computed once and cached. Training the head then takes minutes on a laptop.
+2. **Image head.** A small MLP maps the standardized CLIP embedding into a shared 512-d space.
+3. **Location encoder.** Coordinates are converted to local meters, then encoded with multi-scale random Fourier features and per-scale MLPs, as in [GeoCLIP](https://arxiv.org/abs/2309.16020).
+4. **Training loss.** The sum of two terms:
+   - a symmetric in-batch InfoNCE loss, where near-duplicate positions (under 4 m apart) are not treated as negatives;
+   - an image-to-gallery cross-entropy with distance-smoothed targets (Gaussian, tau = 25 m), so nearby gallery points count as nearly correct.
+5. **Inference.** The image embedding is scored against a fixed gallery of 2,048 GPS points (k-means centers snapped to real training locations). The prediction is the probability-weighted mean of gallery points within a small radius of the top match (radius tuned on validation, 15 m).
+
+### Design notes
+- `model.py` is self-contained: it re-implements the CLIP ViT in plain PyTorch with the same parameter names as `open_clip`, so evaluation needs only `torch` and `numpy`. A test confirms outputs match `open_clip` to about 1e-6.
+- All weights live in one `model.pt` (about 179 MB, backbone stored in fp16).
+- Every saved tensor has a fixed shape. The evaluator only loads tensors whose shapes already match the freshly built model, so nothing is sized by dataset length (hence the fixed-size gallery).
+- Input size is fixed at 224 x 224, and image normalization constants are hard-coded in `model.py`.
+
+## Results
+
+Dataset: 1,969 geotagged photos covering an area roughly 200 m across. Dataset link: **[add Hugging Face dataset link]**.
+
+| Method | Random holdout (295 images) | Block holdout (485 images) |
+|---|---|---|
+| Predict the training-set mean | 71.2 m | 83.0 m |
+| kNN-5 on frozen CLIP features | 23.2 m | 63.4 m |
+| **This model (mean error)** | **12.0 m** | **58.8 m** |
+
+Numbers are mean haversine distance in meters on held-out images.
+
+**How to read this.**
+- The random split is optimistic. Photos taken moments apart from the same spot can land on both sides of the split, so the model partly recognizes places it has effectively seen.
+- The block split holds out whole 60 m by 60 m areas and measures generalization to new places. There the model is only modestly better than kNN and not far from guessing the center, so the head mostly improves *retrieval of known places* and gains little beyond them.
+- Mean-error-based model selection on the same holdout makes both figures slightly optimistic.
+- The final submission model is trained on all 1,969 images, so it has no held-out score of its own.
+
+**Inference speed.** About 34 ms per image on a MacBook Pro CPU.
+
+## Limitations
+- The model can only output locations near its training gallery. Photos from areas it never saw will be pulled toward the nearest known spot.
+- The training area is small (about 200 m across) and the dataset is modest in size.
+- The CLIP backbone is frozen. Fine-tuning the last transformer blocks is untested.
+- Only one pretrained backbone was evaluated in full.
+
+## Repository layout
+
+| File | Purpose |
 |---|---|
-| `model.py` | pure-PyTorch CLIP ViT (open_clip-compatible key names) + head + location encoder + `predict()` |
-| `preprocess.py` | `prepare_data(csv)` → uint8 `(N,3,224,224)`, float64 `(N,2)` |
-| `train.py` | caches features, trains head, tunes averaging radius, exports `model.pt` |
-| `eval_project_a.py` | the course's local evaluator (unchanged) |
-| `tools/` | `selftest.sh` smoke test, ViT-vs-open_clip equivalence check, head unit test, synthetic data maker |
+| `model.py` | CLIP ViT, image head, location encoder, `predict()` |
+| `preprocess.py` | `prepare_data(csv)` returns uint8 images `(N,3,224,224)` and `[lat, lon]` targets |
+| `train.py` | Caches CLIP features, trains the head, tunes the averaging radius, exports `model.pt` |
+| `eval_project_a.py` | Local evaluator (course-provided) |
+| `tools/` | Smoke test, ViT-vs-`open_clip` equivalence check, head unit test, synthetic data generator |
+| `requirements.txt` | Python dependencies |
 
-## 1. Get the Drive images onto your Mac (do ONE of A / B)
-Train from a **local copy**; reading 2,000 files through Drive's streaming mount is slow and flaky.
+## Quickstart
 
-**A. Google Drive for desktop (easiest)**
-1. `brew install --cask google-drive` (or download from google.com/drive/download), open it, sign in.
-2. In Finder: Google Drive → *My Drive* → right-click your image folder → **Offline access → Available offline** (wait for the sync to finish).
-3. Copy it out of the cloud mount (path is `~/Library/CloudStorage/GoogleDrive-<you@email>/My Drive/...`):
-   ```bash
-   mkdir -p ~/img2gps_data
-   rsync -a --info=progress2 "$HOME/Library/CloudStorage/GoogleDrive-YOU@EMAIL/My Drive/<your folder>/" ~/img2gps_data/
-   ```
-   If macOS says "Operation not permitted", give your terminal app access in System Settings → Privacy & Security → Full Disk Access (or Files and Folders), then restart the terminal.
-
-**B. rclone (scriptable, no Finder syncing)**
 ```bash
-brew install rclone
-rclone config          # n → name: gdrive → Storage: drive → scope 1 (full) or 2 (read-only) → accept defaults → browser login
-rclone lsd gdrive:     # sanity check
-rclone copy "gdrive:<your folder>" ~/img2gps_data --progress --transfers 8
-```
-(For a folder someone shared with you, add `--drive-shared-with-me`.)
-
-(The Google Drive MCP connector in Claude is fine for browsing/finding files, but not for bulk-copying thousands of images.)
-
-Check: `ls ~/img2gps_data | head` and that the CSV's image-path column is relative to the CSV (or absolute). `preprocess.py` also falls back to finding files by name under the CSV's folder.
-
-## 2. Python environment (Mac)
-```bash
-cd ~/img2gps                       # this folder
+git clone <this repo> && cd img2gps
 python3 -m venv .venv && source .venv/bin/activate
-pip install -r requirements.txt    # Apple Silicon: the default torch wheel includes MPS support
-bash tools/selftest.sh            # ~1 min; must end with an avg_distance_m number
+pip install -r requirements.txt
+bash tools/selftest.sh      # about 1 minute; ends with an avg_distance_m number
 ```
-## 3. Run it with Claude Code
+
+### Data format
+A CSV with an image-path column (`image_path`, `filepath`, `image`, `path` or `file_name`) and latitude / longitude columns (`Latitude`/`latitude`/`lat` and `Longitude`/`longitude`/`lon`). Image paths are resolved relative to the CSV's folder. Place your data in a local folder (for example `data/`) rather than reading it through a cloud-drive mount.
+
+### Train and evaluate
+
 ```bash
-cd ~/img2gps && claude
+CSV="data/train.csv"
+
+# 1) Random 15% holdout: fast sanity check
+python train.py --csv "$CSV" --out runs/v1
+python eval_project_a.py --model model.py --preprocess preprocess.py \
+    --weights runs/v1/model.pt --csv runs/v1/val_split.csv
+
+# 2) Block holdout: generalization to unseen areas
+python train.py --csv "$CSV" --out runs/block --split-mode block
+
+# 3) Final model on all data (default averaging radius is 15 m)
+python train.py --csv "$CSV" --out runs/final --val-frac 0
 ```
-`CLAUDE.md` already tells Claude Code the grader's rules. A good first prompt: *"Run the selftest, then train on ~/img2gps_data/<csv> and report val error vs the kNN baseline."*
 
-## 4. Train → evaluate → submit
-```bash
-# (a) hold out 15% to see if it works. First run downloads CLIP weights (~350 MB) and caches features (~minutes on M-series).
-python train.py --csv ~/img2gps_data/<train>.csv --out runs/v1
-python eval_project_a.py --model model.py --preprocess preprocess.py --weights runs/v1/model.pt --csv runs/v1/val_split.csv
+The first run downloads CLIP weights (about 350 MB) and caches features per output folder. If you change the CSV, add `--force-extract` or use a new `--out` folder. On Apple Silicon, feature extraction uses the GPU (MPS) automatically; add `--device cpu` if you hit a problem.
 
-# (b) harder honest check: hold out whole 60 m blocks (unseen places)
-python train.py --csv ... --out runs/block --split-mode block
+### Switching backbones
+Edit `BACKBONE` in `model.py` (`vit_b16`, `vit_b16_laion`, `vit_l14`, `vit_l14_laion`), delete the cached `feats.pt`, and retrain. ViT-L/14 is about 5 times slower on CPU with a roughly 615 MB checkpoint.
 
-# (c) final fit on ALL images (use the epoch count that worked in (a))
-python train.py --csv ... --out runs/final --val-frac 0
-```
-Submit `model.py`, `preprocess.py`, `runs/final/model.pt` to the Hugging Face leaderboard (Group ID + alias).
-Escalation ideas, in order: `BACKBONE="vit_b16_laion"` or `"vit_l14"` (≈5× slower on CPU, 615 MB) → more epochs / `--tau-m` 15–40 →
-unfreeze the last 2 ViT blocks at lr 1e-5 (needs image-level training, not yet implemented) → ensemble two backbones.
+## Ideas for future work
+- Collect more photos covering more locations and viewpoints (likely the largest gain).
+- Compare `vit_b16_laion` and larger backbones under the block-holdout metric.
+- Unfreeze the last two ViT blocks at a small learning rate.
+- Augment cached features (flips, crops) and ensemble backbones.
 
-## 5. Things to verify (I could not test these offline)
-- Real CLIP accuracy: the sandbox could not download pretrained weights, so only the architecture (matches open_clip to 1e-6), the plumbing and the head were tested.
-- Ask on Ed whether pretrained CLIP weights are allowed, and whether the leaderboard has CPU-time / file-size limits.
-- Your report needs the dataset on Hugging Face, the code (zip/GitHub), the 5-page report and the video demo (Gradescope).
+## Acknowledgements
+- [GeoCLIP](https://arxiv.org/abs/2309.16020) for the location-encoder and contrastive retrieval idea.
+- [OpenCLIP](https://github.com/mlfoundations/open_clip) and OpenAI CLIP for pretrained weights.
+- CIS 5190 course staff for the project template and local evaluator.
+
+## License
+**[Add a license]**
