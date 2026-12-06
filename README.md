@@ -41,7 +41,7 @@ flowchart LR
 
 ## Results
 
-Dataset: 1,969 geotagged photos covering an area roughly 200 m across. Dataset link: **[add Hugging Face dataset link]**.
+Dataset: 1,969 geotagged photos covering an area roughly 200 m across. Dataset link: **[Hugging Face dataset upload in progress]**.
 
 | Method | Random holdout (295 images) | Block holdout (485 images) |
 |---|---|---|
